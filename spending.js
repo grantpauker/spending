@@ -6,7 +6,7 @@
 // Spending Tracker
 //   • Widget: this month's total, today/this week, recent entries.
 //   • Tap the widget (or run the script): log an expense with a
-//     description + price. "Recent" lets you delete entries or
+//     description + amount. "Recent expenses" lets you delete entries or
 //     copy everything as CSV.
 // Data lives in spending-log.json in your Scriptable folder
 // (iCloud Drive if enabled, otherwise on-device).
@@ -103,26 +103,25 @@ let draft = { desc: "", price: "" }
 async function logExpense(entries) {
   const a = new Alert()
   a.title = "Log expense"
-  a.addTextField("Description", draft.desc)
-  const priceField = a.addTextField("Price", draft.price)
+  a.addTextField("Description (optional)", draft.desc)
+  const priceField = a.addTextField(`Amount (e.g. ${CURRENCY}12.50)`, draft.price)
   priceField.setDecimalPadKeyboard()
-  a.addAction("Log")
-  a.addAction("Recent / Delete")
+  a.addAction("Save expense")
+  a.addAction("Recent expenses")
   a.addCancelAction("Cancel")
 
   const choice = await a.presentAlert()
   if (choice === -1) return false
+  draft = { desc: a.textFieldValue(0), price: a.textFieldValue(1) }
   if (choice === 1) {
     await manage(entries)
     return true
   }
 
-  const description = a.textFieldValue(0).trim() || "Untitled"
-  const priceText = a.textFieldValue(1)
-  const amount = parsePrice(priceText)
+  const description = draft.desc.trim() || "Untitled"
+  const amount = parsePrice(draft.price)
   if (amount === null) {
-    draft = { desc: description, price: priceText }
-    await notice("Enter a valid price", "Use a number greater than 0, like 12.50")
+    await notice("Enter an amount", "Use a number greater than zero, such as 12.50.")
     return true
   }
 
@@ -132,50 +131,50 @@ async function logExpense(entries) {
 
   const t = totals(entries)
   const done = new Alert()
-  done.title = `Logged ${money(amount)}`
-  done.message = `${description}\n\nToday ${money(t.today)} · Week ${money(t.week)} · Month ${money(t.month)}`
+  done.title = `Saved ${money(amount)}`
+  done.message = `${description}\n\nToday: ${money(t.today)}\nThis week: ${money(t.week)}\nThis month: ${money(t.month)}`
+  done.addAction("Done")
   done.addAction("Log another")
-  done.addCancelAction("Done")
-  return (await done.presentAlert()) === 0
+  return (await done.presentAlert()) === 1
 }
 
 // ---------- in-app: recent / delete / export ----------
 async function manage(entries) {
-  if (!entries.length) {
-    await notice("Nothing logged yet")
-    return
-  }
-  const recent = entries.map((e, i) => ({ e, i })).slice(-20).reverse()
+  while (entries.length) {
+    const start = Math.max(0, entries.length - 20)
+    const recent = entries.slice(start).reverse()
 
-  const s = new Alert()
-  s.title = "Recent expenses"
-  s.message = "Tap an entry to delete it."
-  s.addAction("📋 Copy all as CSV")
-  for (const { e } of recent) {
-    s.addAction(`${shortDate(e.date)}  ${e.description} — ${money(e.amount)}`)
-  }
-  s.addCancelAction("Back")
+    const s = new Alert()
+    s.title = "Recent expenses"
+    s.message = start ? `Showing the latest ${recent.length} of ${entries.length}.` : "Newest first."
+    for (const e of recent) {
+      s.addAction(`${money(e.amount)} · ${e.description} · ${shortDate(e.date)}`)
+    }
+    s.addAction("Copy all as CSV")
+    s.addCancelAction("Back")
 
-  const pick = await s.presentSheet()
-  if (pick === -1) return
-  if (pick === 0) {
-    const rows = entries.map(e =>
-      `${e.date},"${e.description.replace(/"/g, '""')}",${e.amount.toFixed(2)}`)
-    Pasteboard.copy(["date,description,amount", ...rows].join("\n"))
-    await notice("Copied", `${entries.length} entries copied to the clipboard.`)
-    return
-  }
+    const pick = await s.presentSheet()
+    if (pick === -1) return
+    if (pick === recent.length) {
+      const rows = entries.map(e =>
+        `${e.date},"${e.description.replace(/"/g, '""')}",${e.amount.toFixed(2)}`)
+      Pasteboard.copy(["date,description,amount", ...rows].join("\n"))
+      await notice("CSV copied", "All expenses were copied to the clipboard.")
+      continue
+    }
 
-  const { e, i } = recent[pick - 1]
-  const c = new Alert()
-  c.title = "Delete this entry?"
-  c.message = `${shortDate(e.date)}  ${e.description} — ${money(e.amount)}`
-  c.addDestructiveAction("Delete")
-  c.addCancelAction("Keep")
-  if ((await c.presentAlert()) === 0) {
-    entries.splice(i, 1)
-    save(entries)
+    const e = recent[pick]
+    const c = new Alert()
+    c.title = "Delete this expense?"
+    c.message = `${e.description}\n${money(e.amount)} · ${shortDate(e.date)}`
+    c.addDestructiveAction("Delete")
+    c.addCancelAction("Keep")
+    if ((await c.presentAlert()) === 0) {
+      entries.splice(entries.length - 1 - pick, 1)
+      save(entries)
+    }
   }
+  await notice("No expenses yet", "Saved expenses will appear here.")
 }
 
 // ---------- widget ----------
