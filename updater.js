@@ -1,6 +1,6 @@
 // icon-color: deep-gray; icon-glyph: sync-alt;
-const URL = "https://raw.githubusercontent.com/USER/REPO/main/Spending%20Tracker.js"
-const NAME = "Spending Tracker.js"
+const URL = "https://raw.githubusercontent.com/grantpauker/spending/refs/heads/main/spending.js"
+const NAME = "spending.js"
 
 const req = new Request(URL)
 const code = await req.loadString()
