@@ -144,16 +144,39 @@ async function manage(entries) {
     const start = Math.max(0, entries.length - 20)
     const recent = entries.slice(start).reverse()
 
-    const s = new Alert()
-    s.title = "Recent expenses"
-    s.message = start ? `Showing the latest ${recent.length} of ${entries.length}.` : "Newest first."
-    for (const e of recent) {
-      s.addAction(`${money(e.amount)} · ${e.description} · ${shortDate(e.date)}`)
-    }
-    s.addAction("Copy all as CSV")
-    s.addCancelAction("Back")
+    const table = new UITable()
+    table.showSeparators = true
 
-    const pick = await s.presentSheet()
+    const header = new UITableRow()
+    header.isHeader = true
+    header.height = 54
+    header.addText("Recent expenses", start ? `Latest ${recent.length} of ${entries.length}` : "Newest first")
+    table.addRow(header)
+
+    let pick = -1
+    const controls = new UITableRow()
+    const back = controls.addButton("Back")
+    back.dismissOnTap = true
+    back.onTap = () => { pick = -1 }
+    const csv = controls.addButton("Copy all as CSV")
+    csv.dismissOnTap = true
+    csv.onTap = () => { pick = recent.length }
+    csv.rightAligned()
+    table.addRow(controls)
+
+    for (const [index, e] of recent.entries()) {
+      const row = new UITableRow()
+      row.height = 54
+      row.addText(e.description, shortDate(e.date)).widthWeight = 3
+      const amount = row.addText(money(e.amount))
+      amount.widthWeight = 2
+      amount.rightAligned()
+      row.dismissOnSelect = true
+      row.onSelect = () => { pick = index }
+      table.addRow(row)
+    }
+
+    await table.present()
     if (pick === -1) return
     if (pick === recent.length) {
       const rows = entries.map(e =>
