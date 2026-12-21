@@ -153,51 +153,154 @@ function recentData(entries) {
   }
 }
 
+function copyExpenses(entries) {
+  const rows = entries.map(e =>
+    `${e.date},"${e.description.replace(/"/g, '""')}",${e.amount.toFixed(2)}`)
+  Pasteboard.copy(["date,description,amount", ...rows].join("\n"))
+}
+
+function removeExpense(entries, index) {
+  const next = entries.slice()
+  next.splice(index, 1)
+  save(next)
+  entries.splice(index, 1)
+}
+
 async function manage(entries) {
   if (!entries.length) {
     await notice("No expenses yet", "Saved expenses will appear here.")
     return
   }
 
-  const view = new WebView()
-  await view.loadHTML(RECENT_PAGE)
-  await view.evaluateJavaScript(`render(${JSON.stringify(recentData(entries))})`)
-
-  let dismissed = false
-  const closed = view.present().then(() => { dismissed = true; return null })
-  while (!dismissed) {
-    const request = await Promise.race([closed, view.evaluateJavaScript("nextAction(completion)", true)])
-    if (dismissed) break
-    const action = JSON.parse(request)
-    let data = null
-    let message
-    try {
-      if (action.type === "csv") {
-        const rows = entries.map(e =>
-          `${e.date},"${e.description.replace(/"/g, '""')}",${e.amount.toFixed(2)}`)
-        Pasteboard.copy(["date,description,amount", ...rows].join("\n"))
-        message = "All expenses copied as CSV."
-      } else if (action.type === "delete" && Number.isInteger(action.index) &&
-                 action.index >= Math.max(0, entries.length - RECENT_LIMIT) && action.index < entries.length) {
-        const next = entries.slice()
-        next.splice(action.index, 1)
-        save(next)
-        entries.splice(action.index, 1)
-        data = recentData(entries)
-        message = "Expense deleted."
-      } else {
-        message = "That action is no longer available."
-      }
-    } catch (err) {
-      message = `Couldn't finish: ${err.message}`
-    }
-    await Promise.race([closed, view.evaluateJavaScript(`finish(${JSON.stringify(data)}, ${JSON.stringify(message)})`)])
+  try {
+    await showSwipeList(entries)
+  } catch (err) {
+    console.log(`Swipe list unavailable: ${err.message}`)
+    await showRecentTable(entries)
   }
 }
 
-// The page is local; expense text is inserted as text, never as HTML.
-const RECENT_PAGE = `<!doctype html>
+async function showSwipeList(entries) {
+  const view = new WebView()
+  // Render the first rows with the page, not through a later app-to-page call.
+  await view.loadHTML(recentPage(recentContent(entries)))
+  const status = await view.evaluateJavaScript("window.trackSpendingRecent ? 'ready' : ''")
+  if (status !== "ready") {
+    throw new Error("Couldn't start the swipe controls")
+  }
+
+  let dismissed = false
+  const closed = view.present().then(() => { dismissed = true; return null })
+  try {
+    while (!dismissed) {
+      const request = await Promise.race([
+        closed, view.evaluateJavaScript("window.trackSpendingRecent.nextAction(completion)", true)
+      ])
+      if (dismissed) break
+      const action = JSON.parse(request)
+      let data = null
+      let message
+      try {
+        if (action.type === "csv") {
+          copyExpenses(entries)
+          message = "All expenses copied as CSV."
+        } else if (action.type === "delete" && Number.isInteger(action.index) &&
+                   action.index >= Math.max(0, entries.length - RECENT_LIMIT) && action.index < entries.length) {
+          removeExpense(entries, action.index)
+          data = recentContent(entries)
+          message = "Expense deleted."
+        } else {
+          message = "That action is no longer available."
+        }
+      } catch (err) {
+        message = `Couldn't finish: ${err.message}`
+      }
+      await Promise.race([
+        closed, view.evaluateJavaScript(`window.trackSpendingRecent.finish(${JSON.stringify(data)}, ${JSON.stringify(message)})`)
+      ])
+    }
+  } catch (err) {
+    // Wait for the current sheet to close before presenting the native list.
+    await closed
+    throw err
+  }
+}
+
+async function showRecentTable(entries) {
+  while (entries.length) {
+    const table = new UITable()
+    table.showSeparators = true
+    const header = new UITableRow()
+    header.isHeader = true
+    header.height = 54
+    header.addText("Recent expenses", "Tap an expense to delete it")
+    table.addRow(header)
+
+    let selection = null
+    const controls = new UITableRow()
+    const back = controls.addButton("Back")
+    back.onTap = () => {}
+    back.dismissOnTap = true
+    const csv = controls.addButton("Copy all as CSV")
+    csv.dismissOnTap = true
+    csv.onTap = () => { selection = "csv" }
+    csv.rightAligned()
+    table.addRow(controls)
+
+    for (const entry of recentData(entries).rows) {
+      const row = new UITableRow()
+      row.height = 54
+      row.addText(entry.description, entry.date).widthWeight = 3
+      const amount = row.addText(entry.amount)
+      amount.widthWeight = 2
+      amount.rightAligned()
+      row.dismissOnSelect = true
+      row.onSelect = () => { selection = entry }
+      table.addRow(row)
+    }
+
+    await table.present()
+    if (!selection) return
+    if (selection === "csv") {
+      copyExpenses(entries)
+      await notice("CSV copied", "All expenses were copied to the clipboard.")
+      continue
+    }
+    const confirm = new Alert()
+    confirm.title = "Delete this expense?"
+    confirm.message = `${selection.description}\n${selection.amount} · ${selection.date}`
+    confirm.addDestructiveAction("Delete")
+    confirm.addCancelAction("Keep")
+    if ((await confirm.presentAlert()) === 0) removeExpense(entries, selection.index)
+  }
+  await notice("No expenses yet", "Saved expenses will appear here.")
+}
+
+function escapeHTML(text) {
+  const entities = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }
+  return String(text).replace(/[&<>"']/g, char => entities[char])
+}
+
+function recentContent(entries) {
+  const { rows, total } = recentData(entries)
+  const heading = total > rows.length ? `Latest ${rows.length} of ${total}. ` : ""
+  const summary = rows.length ? heading + "Swipe left or tap ··· to delete." : "No expenses yet."
+  const markup = rows.map(entry => {
+    const description = escapeHTML(entry.description)
+    return `<li data-index="${entry.index}"><div class="front">
+      <div class="details"><div class="description">${description}</div><small>${escapeHTML(entry.date)}</small></div>
+      <span class="amount">${escapeHTML(entry.amount)}</span>
+      <button class="more" aria-label="Delete options for ${description}" aria-expanded="false">···</button>
+    </div><button class="remove" hidden>Delete</button></li>`
+  }).join("")
+  return { summary, markup }
+}
+
+// Only escaped expense text goes into the local HTML page.
+function recentPage({ summary, markup }) {
+  return `<!doctype html>
 <html lang="en">
+<head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
@@ -232,10 +335,12 @@ const RECENT_PAGE = `<!doctype html>
   .danger { background: var(--red); color: white; border: 0; }
   @media (prefers-reduced-motion: reduce) { .front { transition: none; } }
 </style>
+</head>
+<body>
 <header><h1>Recent expenses</h1><button class="control" id="copy">Copy all as CSV</button></header>
-<p id="summary"></p>
+<p id="summary">${summary}</p>
 <p id="status" role="status"></p>
-<ul id="list"></ul>
+<ul id="list">${markup}</ul>
 <dialog id="confirm" aria-labelledby="confirmTitle">
   <h2 id="confirmTitle">Delete this expense?</h2>
   <p id="selected"></p>
@@ -245,9 +350,10 @@ const RECENT_PAGE = `<!doctype html>
   </form>
 </dialog>
 <script>
+(() => {
   const list = document.getElementById('list')
   const copy = document.getElementById('copy')
-  const status = document.getElementById('status')
+  const feedback = document.getElementById('status')
   const confirmBox = document.getElementById('confirm')
   let openRow, selectedIndex, waiting, queued, busy = false
 
@@ -262,7 +368,7 @@ const RECENT_PAGE = `<!doctype html>
   function send(action) {
     if (busy) return
     busy = copy.disabled = true
-    status.textContent = ''
+    feedback.textContent = ''
     const request = JSON.stringify(action)
     if (waiting) {
       const callback = waiting
@@ -271,8 +377,13 @@ const RECENT_PAGE = `<!doctype html>
     } else queued = request
   }
   function finish(data, message) {
-    if (data) render(data)
-    status.textContent = message
+    if (data) {
+      openRow = null
+      document.getElementById('summary').textContent = data.summary
+      list.innerHTML = data.markup
+      bindRows()
+    }
+    feedback.textContent = message
     busy = copy.disabled = false
   }
 
@@ -317,48 +428,34 @@ const RECENT_PAGE = `<!doctype html>
     front.addEventListener('pointercancel', end)
   }
 
-  function element(tag, className, text) {
-    const node = document.createElement(tag)
-    node.className = className
-    if (text != null) node.textContent = text
-    return node
-  }
-  function render(data) {
-    openRow = null
-    document.getElementById('summary').textContent = !data.rows.length ? 'No expenses yet.' :
-      (data.total > data.rows.length ? 'Latest ' + data.rows.length + ' of ' + data.total + '. ' : '') +
-      'Swipe left or tap ··· to delete.'
-    list.replaceChildren()
-    for (const entry of data.rows) {
-      const row = element('li', 'expense')
-      const remove = element('button', 'remove', 'Delete')
-      remove.hidden = true
+  function bindRows() {
+    for (const row of list.children) {
+      const front = row.querySelector('.front')
+      const remove = row.querySelector('.remove')
+      const more = row.querySelector('.more')
       remove.onclick = () => {
         if (busy) return
-        selectedIndex = entry.index
-        document.getElementById('selected').textContent = entry.description + ' · ' + entry.amount + ' · ' + entry.date
+        selectedIndex = Number(row.dataset.index)
+        const details = ['.description', '.amount', 'small'].map(selector => row.querySelector(selector).textContent)
+        document.getElementById('selected').textContent = details.join(' · ')
         confirmBox.returnValue = 'keep'
         confirmBox.showModal()
       }
-      const front = element('div', 'front')
-      const details = element('div', 'details')
-      details.append(element('div', 'description', entry.description), element('small', '', entry.date))
-      const more = element('button', 'more', '···')
-      more.setAttribute('aria-label', 'Delete options for ' + entry.description)
-      more.setAttribute('aria-expanded', 'false')
       more.onclick = () => { if (!busy) showDelete(row, openRow !== row) }
-      front.append(details, element('span', 'amount', entry.amount), more)
-      row.append(front, remove)
-      list.append(row)
       enableSwipe(row, front, remove)
     }
   }
+  bindRows()
   copy.onclick = () => send({ type: 'csv' })
   confirmBox.addEventListener('close', () => {
     if (confirmBox.returnValue === 'delete') send({ type: 'delete', index: selectedIndex })
   })
+  window.trackSpendingRecent = { nextAction, finish }
+})()
 </script>
+</body>
 </html>`
+}
 
 // ---------- widget ----------
 const BG = Color.dynamic(new Color("#FFFFFF"), new Color("#1C1C1E"))
