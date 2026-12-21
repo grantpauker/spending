@@ -139,66 +139,226 @@ async function logExpense(entries) {
 }
 
 // ---------- in-app: recent / delete / export ----------
+const RECENT_LIMIT = 20
+
+function recentData(entries) {
+  return {
+    total: entries.length,
+    rows: entries.slice(-RECENT_LIMIT).reverse().map((e, offset) => ({
+      index: entries.length - 1 - offset,
+      description: e.description,
+      date: shortDate(e.date),
+      amount: money(e.amount)
+    }))
+  }
+}
+
 async function manage(entries) {
-  while (entries.length) {
-    const start = Math.max(0, entries.length - 20)
-    const recent = entries.slice(start).reverse()
+  if (!entries.length) {
+    await notice("No expenses yet", "Saved expenses will appear here.")
+    return
+  }
 
-    const table = new UITable()
-    table.showSeparators = true
+  const view = new WebView()
+  await view.loadHTML(RECENT_PAGE)
+  await view.evaluateJavaScript(`render(${JSON.stringify(recentData(entries))})`)
 
-    const header = new UITableRow()
-    header.isHeader = true
-    header.height = 54
-    header.addText("Recent expenses", start ? `Latest ${recent.length} of ${entries.length}` : "Newest first")
-    table.addRow(header)
-
-    let pick = -1
-    const controls = new UITableRow()
-    const back = controls.addButton("Back")
-    back.dismissOnTap = true
-    back.onTap = () => { pick = -1 }
-    const csv = controls.addButton("Copy all as CSV")
-    csv.dismissOnTap = true
-    csv.onTap = () => { pick = recent.length }
-    csv.rightAligned()
-    table.addRow(controls)
-
-    for (const [index, e] of recent.entries()) {
-      const row = new UITableRow()
-      row.height = 54
-      row.addText(e.description, shortDate(e.date)).widthWeight = 3
-      const amount = row.addText(money(e.amount))
-      amount.widthWeight = 2
-      amount.rightAligned()
-      row.dismissOnSelect = true
-      row.onSelect = () => { pick = index }
-      table.addRow(row)
+  let dismissed = false
+  const closed = view.present().then(() => { dismissed = true; return null })
+  while (!dismissed) {
+    const request = await Promise.race([closed, view.evaluateJavaScript("nextAction(completion)", true)])
+    if (dismissed) break
+    const action = JSON.parse(request)
+    let data = null
+    let message
+    try {
+      if (action.type === "csv") {
+        const rows = entries.map(e =>
+          `${e.date},"${e.description.replace(/"/g, '""')}",${e.amount.toFixed(2)}`)
+        Pasteboard.copy(["date,description,amount", ...rows].join("\n"))
+        message = "All expenses copied as CSV."
+      } else if (action.type === "delete" && Number.isInteger(action.index) &&
+                 action.index >= Math.max(0, entries.length - RECENT_LIMIT) && action.index < entries.length) {
+        const next = entries.slice()
+        next.splice(action.index, 1)
+        save(next)
+        entries.splice(action.index, 1)
+        data = recentData(entries)
+        message = "Expense deleted."
+      } else {
+        message = "That action is no longer available."
+      }
+    } catch (err) {
+      message = `Couldn't finish: ${err.message}`
     }
+    await Promise.race([closed, view.evaluateJavaScript(`finish(${JSON.stringify(data)}, ${JSON.stringify(message)})`)])
+  }
+}
 
-    await table.present()
-    if (pick === -1) return
-    if (pick === recent.length) {
-      const rows = entries.map(e =>
-        `${e.date},"${e.description.replace(/"/g, '""')}",${e.amount.toFixed(2)}`)
-      Pasteboard.copy(["date,description,amount", ...rows].join("\n"))
-      await notice("CSV copied", "All expenses were copied to the clipboard.")
-      continue
+// The page is local; expense text is inserted as text, never as HTML.
+const RECENT_PAGE = `<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Recent expenses</title>
+<style>
+  :root { color-scheme: light dark; --row: #fff; --bg: #f2f2f7; --line: #dddde3; --muted: #66666e; --red: #bd2020; }
+  @media (prefers-color-scheme: dark) {
+    :root { --row: #222226; --bg: #111113; --line: #444449; --muted: #b0b0b8; --red: #ac2323; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 16px; padding-bottom: max(20px, env(safe-area-inset-bottom)); background: var(--bg); font-family: system-ui, sans-serif; font: -apple-system-body; }
+  header { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px; justify-content: space-between; }
+  h1 { font-size: 1.35em; margin: 0; }
+  button { font: inherit; color: inherit; cursor: pointer; min-height: 44px; }
+  .control { border: 1px solid var(--line); border-radius: 10px; background: var(--row); padding: 0 12px; }
+  #summary, #status, small { color: var(--muted); }
+  #status { min-height: 1.3em; margin: 8px 0; }
+  #list { list-style: none; padding: 0; margin: 0; border-radius: 12px; overflow: hidden; }
+  li { position: relative; overflow: hidden; border-bottom: 1px solid var(--line); }
+  li:last-child { border-bottom: 0; }
+  .remove { position: absolute; inset: 0 0 0 auto; width: 88px; border: 0; background: var(--red); color: white; }
+  .front { position: relative; z-index: 1; display: flex; align-items: center; gap: 8px; padding: 8px 8px 8px 12px; background: var(--row); touch-action: pan-y; user-select: none; transition: transform .18s ease; }
+  .open .front { transform: translateX(-88px); }
+  .details { flex: 1; min-width: 0; }
+  .description { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .amount { white-space: nowrap; font-variant-numeric: tabular-nums; font-weight: 600; }
+  .more { border: 0; background: transparent; width: 44px; padding: 0; font-weight: bold; }
+  dialog { max-width: min(320px, calc(100% - 32px)); border: 1px solid var(--line); border-radius: 16px; background: var(--row); color: inherit; }
+  dialog::backdrop { background: #0007; }
+  dialog p { overflow-wrap: anywhere; }
+  dialog form { display: flex; justify-content: flex-end; gap: 8px; }
+  .danger { background: var(--red); color: white; border: 0; }
+  @media (prefers-reduced-motion: reduce) { .front { transition: none; } }
+</style>
+<header><h1>Recent expenses</h1><button class="control" id="copy">Copy all as CSV</button></header>
+<p id="summary"></p>
+<p id="status" role="status"></p>
+<ul id="list"></ul>
+<dialog id="confirm" aria-labelledby="confirmTitle">
+  <h2 id="confirmTitle">Delete this expense?</h2>
+  <p id="selected"></p>
+  <form method="dialog">
+    <button class="control" value="keep" autofocus>Keep</button>
+    <button class="control danger" value="delete">Delete</button>
+  </form>
+</dialog>
+<script>
+  const list = document.getElementById('list')
+  const copy = document.getElementById('copy')
+  const status = document.getElementById('status')
+  const confirmBox = document.getElementById('confirm')
+  let openRow, selectedIndex, waiting, queued, busy = false
+
+  // Scriptable receives one action, responds, then starts listening again.
+  function nextAction(callback) {
+    if (queued) {
+      const action = queued
+      queued = null
+      callback(action)
+    } else waiting = callback
+  }
+  function send(action) {
+    if (busy) return
+    busy = copy.disabled = true
+    status.textContent = ''
+    const request = JSON.stringify(action)
+    if (waiting) {
+      const callback = waiting
+      waiting = null
+      callback(request)
+    } else queued = request
+  }
+  function finish(data, message) {
+    if (data) render(data)
+    status.textContent = message
+    busy = copy.disabled = false
+  }
+
+  function showDelete(row, open) {
+    if (openRow && openRow !== row) showDelete(openRow, false)
+    row.classList.toggle('open', open)
+    row.querySelector('.remove').hidden = !open
+    row.querySelector('.more').setAttribute('aria-expanded', String(open))
+    openRow = open ? row : null
+  }
+
+  function enableSwipe(row, front, remove) {
+    let start
+    front.addEventListener('pointerdown', e => {
+      if (busy || !e.isPrimary || e.pointerType === 'mouse' || e.target.closest('button')) return
+      start = { id: e.pointerId, x: e.clientX, y: e.clientY, open: openRow === row }
+    })
+    front.addEventListener('pointermove', e => {
+      if (!start || e.pointerId !== start.id) return
+      const dx = e.clientX - start.x
+      const dy = e.clientY - start.y
+      if (!start.swiping) {
+        if (Math.abs(dx) < 9 || Math.abs(dx) <= Math.abs(dy)) return
+        if (dx > 0 && !start.open) return
+        start.swiping = true
+        showDelete(row, true)
+        front.style.transition = 'none'
+      }
+      const width = remove.offsetWidth
+      front.style.transform = 'translateX(' + Math.min(0, Math.max(-width, (start.open ? -width : 0) + dx)) + 'px)'
+    })
+    function end(e) {
+      if (!start || e.pointerId !== start.id) return
+      const { x, open, swiping } = start
+      start = null
+      if (!swiping) return
+      const dx = e.clientX - x
+      showDelete(row, e.type === 'pointercancel' ? open : open ? dx < 32 : dx <= -32)
+      front.style.transition = front.style.transform = ''
     }
+    front.addEventListener('pointerup', end)
+    front.addEventListener('pointercancel', end)
+  }
 
-    const e = recent[pick]
-    const c = new Alert()
-    c.title = "Delete this expense?"
-    c.message = `${e.description}\n${money(e.amount)} · ${shortDate(e.date)}`
-    c.addDestructiveAction("Delete")
-    c.addCancelAction("Keep")
-    if ((await c.presentAlert()) === 0) {
-      entries.splice(entries.length - 1 - pick, 1)
-      save(entries)
+  function element(tag, className, text) {
+    const node = document.createElement(tag)
+    node.className = className
+    if (text != null) node.textContent = text
+    return node
+  }
+  function render(data) {
+    openRow = null
+    document.getElementById('summary').textContent = !data.rows.length ? 'No expenses yet.' :
+      (data.total > data.rows.length ? 'Latest ' + data.rows.length + ' of ' + data.total + '. ' : '') +
+      'Swipe left or tap ··· to delete.'
+    list.replaceChildren()
+    for (const entry of data.rows) {
+      const row = element('li', 'expense')
+      const remove = element('button', 'remove', 'Delete')
+      remove.hidden = true
+      remove.onclick = () => {
+        if (busy) return
+        selectedIndex = entry.index
+        document.getElementById('selected').textContent = entry.description + ' · ' + entry.amount + ' · ' + entry.date
+        confirmBox.returnValue = 'keep'
+        confirmBox.showModal()
+      }
+      const front = element('div', 'front')
+      const details = element('div', 'details')
+      details.append(element('div', 'description', entry.description), element('small', '', entry.date))
+      const more = element('button', 'more', '···')
+      more.setAttribute('aria-label', 'Delete options for ' + entry.description)
+      more.setAttribute('aria-expanded', 'false')
+      more.onclick = () => { if (!busy) showDelete(row, openRow !== row) }
+      front.append(details, element('span', 'amount', entry.amount), more)
+      row.append(front, remove)
+      list.append(row)
+      enableSwipe(row, front, remove)
     }
   }
-  await notice("No expenses yet", "Saved expenses will appear here.")
-}
+  copy.onclick = () => send({ type: 'csv' })
+  confirmBox.addEventListener('close', () => {
+    if (confirmBox.returnValue === 'delete') send({ type: 'delete', index: selectedIndex })
+  })
+</script>
+</html>`
 
 // ---------- widget ----------
 const BG = Color.dynamic(new Color("#FFFFFF"), new Color("#1C1C1E"))
